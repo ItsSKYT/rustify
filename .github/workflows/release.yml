@@ -30,7 +30,7 @@ jobs:
             os: ubuntu-24.04-arm
             artifact: Rustify-linux-arm64.tar.gz
           - name: macOS (Apple Silicon)
-            os: macos-14
+            os: macos-latest
             artifact: Rustify-macos-arm64.zip
     steps:
       - uses: actions/checkout@v4
