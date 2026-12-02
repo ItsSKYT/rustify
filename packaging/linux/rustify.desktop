@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rustify
+GenericName=Music Player
+Comment=Lightweight Spotify client written in Rust
+Exec=rustify
+Icon=rustify
+Terminal=false
+Categories=Audio;Music;Player;AudioVideo;
+Keywords=spotify;music;player;
+StartupWMClass=rustify

@@ -1,0 +1,11 @@
+/target
+
+# Never commit local secrets or logs
+settings.json
+credentials.json
+*.log
+.env
+
+# Soloist is personal and must not be redistributed
+soloist*.zip
+soloist.exe

@@ -1,0 +1,47 @@
+[package]
+name = "rustify"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight Spotify desktop client in Rust + GPUI"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+
+[dependencies]
+gpui = "0.2.2"
+protobuf = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+dirs = "6"
+futures = "0.3"
+rand = "0.9"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+smallvec = "1"
+sha2 = "0.10"
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[build-dependencies]
+winresource = "0.1"
+protobuf-codegen = "=3.7.2"
+
+[patch.crates-io]
+# Linux build fix for a GPUI dependency, see patches/README.md
+xattr = { path = "patches/xattr" }
