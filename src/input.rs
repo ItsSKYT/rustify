@@ -46,7 +46,11 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Show "•" instead of the text (API keys).
+    masked: bool,
 }
+
+const BULLET: &str = "\u{2022}";
 
 impl EventEmitter<InputEvent> for TextInput {}
 
@@ -60,6 +64,45 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            masked: false,
+        }
+    }
+
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        self.masked = masked;
+        self.last_layout = None;
+        cx.notify();
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.masked
+    }
+
+    /// Text actually drawn (bullets when masked).
+    fn display_text(&self) -> SharedString {
+        if self.masked {
+            BULLET.repeat(self.content.chars().count()).into()
+        } else {
+            self.content.clone()
+        }
+    }
+
+    /// Byte offset in `content` -> byte offset in the displayed text.
+    fn to_display(&self, o: usize) -> usize {
+        if self.masked {
+            self.content[..o.min(self.content.len())].chars().count() * BULLET.len()
+        } else {
+            o
+        }
+    }
+
+    /// Byte offset in the displayed text -> byte offset in `content`.
+    fn from_display(&self, d: usize) -> usize {
+        if self.masked {
+            let n = d / BULLET.len();
+            self.content.char_indices().nth(n).map(|(i, _)| i).unwrap_or(self.content.len())
+        } else {
+            d.min(self.content.len())
         }
     }
 
@@ -150,9 +193,10 @@ impl TextInput {
         self.replace_text_in_range(None, "", w, cx);
     }
     fn on_mouse_down(&mut self, e: &MouseDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
         w.focus(&self.focus_handle);
         let idx = match (&self.last_bounds, &self.last_layout) {
-            (Some(b), Some(l)) => l.closest_index_for_x(e.position.x - b.left()),
+            (Some(b), Some(l)) => self.from_display(l.closest_index_for_x(e.position.x - b.left())),
             _ => self.content.len(),
         };
         self.move_to(idx.min(self.content.len()), cx);
@@ -268,8 +312,8 @@ impl EntityInputHandler for TextInput {
         let l = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&r);
         Some(Bounds::from_corners(
-            point(bounds.left() + l.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + l.x_for_index(range.end), bounds.bottom()),
+            point(bounds.left() + l.x_for_index(self.to_display(range.start)), bounds.top()),
+            point(bounds.left() + l.x_for_index(self.to_display(range.end)), bounds.bottom()),
         ))
     }
 
@@ -281,7 +325,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let b = self.last_bounds?;
         let l = self.last_layout.as_ref()?;
-        let idx = l.index_for_x(p.x - b.left())?;
+        let idx = self.from_display(l.index_for_x(p.x - b.left())?);
         Some(self.off_to_utf16(idx))
     }
 }
@@ -338,12 +382,12 @@ impl gpui::Element for TextElement {
     ) -> Prepaint {
         let input = self.input.read(cx);
         let content = input.content.clone();
-        let sel = input.selected_range.clone();
+        let sel = input.to_display(input.selected_range.start)..input.to_display(input.selected_range.end);
         let style = window.text_style();
         let (text, color) = if content.is_empty() {
             (input.placeholder.clone(), hsla(0., 0., 1., 0.45))
         } else {
-            (content, style.color)
+            (input.display_text(), style.color)
         };
         let run = TextRun {
             len: text.len(),

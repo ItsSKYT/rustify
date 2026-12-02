@@ -82,10 +82,13 @@ pub enum Cmd {
     AddToPlaylist(Str, Track),
     /// Save Soloist settings and (re)start the playback engine.
     ConfigureSoloist { path: String, key: String },
+    /// Soloist cache size in MB (applies when the player restarts).
+    SetSoloistCache(u32),
     // internal
     /// Interactive login finished: refresh token or error text.
     LoginFinished(Result<String, String>),
-    Solo(crate::soloist::SoloEvent),
+    /// Event from the Soloist started as generation `.0` (older generations are ignored).
+    Solo(u64, crate::soloist::SoloEvent),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,8 +108,8 @@ pub enum Event {
     Saved(Str, bool),
     /// Cover key, then BGRA pixels (width, height, data) or None on failure.
     Image(Str, Option<(u32, u32, Vec<u8>)>),
-    /// Playback engine name, human readable status, Soloist path, whether a key is set.
-    Engine { name: Str, status: Str, path: Str, key_set: bool },
+    /// Playback engine state for the Settings page.
+    Engine(EngineInfo),
     /// Lyrics for a track id; None = Spotify has no lyrics for it.
     Lyrics(Str, Option<LyricsData>),
     /// Liked track ids and ids of tracks that are in the user's own playlists.
@@ -114,6 +117,36 @@ pub enum Event {
     Friends(Vec<FriendActivity>),
     Devices(Vec<ConnectDevice>),
 }
+
+/// Coarse state of the playback engine (drives the status badge in Settings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EngineState {
+    /// Not started yet (not logged in).
+    #[default]
+    Stopped,
+    Starting,
+    Ready,
+    /// Running, but Spotify has not paired the device with the account yet.
+    NotPaired,
+    MissingFile,
+    MissingKey,
+    Error,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EngineInfo {
+    pub state: EngineState,
+    /// Human readable status / error text.
+    pub status: Str,
+    /// Soloist executable that will be used (found or configured).
+    pub path: Str,
+    pub key_set: bool,
+    /// Soloist cache size in MB.
+    pub cache_mb: u32,
+}
+
+/// Soloist cache sizes offered in Settings (MB).
+pub const CACHE_SIZES: [u32; 4] = [300, 1024, 2048, 5120];
 
 #[derive(Serialize, Deserialize, Default)]
 struct Settings {
@@ -137,6 +170,9 @@ struct Settings {
     /// UI language code ("pl", "en", "de", "es").
     #[serde(default)]
     language: Option<String>,
+    /// Soloist audio cache size in MB.
+    #[serde(default)]
+    soloist_cache_mb: Option<u32>,
 }
 
 enum Engine {
@@ -152,6 +188,10 @@ struct SoloState {
     expect: Option<Str>,
     confirmed: bool,
     status: String,
+    /// Soloist reported its login state at least once.
+    auth_seen: bool,
+    /// The daemon or its socket went away.
+    closed: bool,
     /// Soloist's own shuffle/repeat are switched off while Rustify runs the queue.
     neutral: bool,
 }
@@ -185,7 +225,11 @@ struct Backend {
     engine: Engine,
     /// Why the playback engine isn't running (shown in the UI).
     engine_error: Option<String>,
+    /// Kind of `engine_error` (MissingFile / MissingKey / Error).
+    engine_error_state: EngineState,
     engine_restarts: u32,
+    /// Bumped on every engine start; events from an older Soloist are dropped.
+    engine_gen: u64,
     /// Spotify drives playback (see `PlaybackState::native`).
     native: bool,
     native_queue: Vec<Track>,
@@ -242,6 +286,8 @@ async fn run(ev: UnboundedSender<Event>, cmd_tx: mpsc::UnboundedSender<Cmd>, mut
         history: Vec::new(),
         engine: Engine::None,
         engine_error: None,
+        engine_error_state: EngineState::Stopped,
+        engine_gen: 0,
         engine_restarts: 0,
         native: false,
         native_queue: Vec::new(),
@@ -354,24 +400,40 @@ impl Backend {
 
     // ------------------------------------------------------------ engines
 
+    fn cache_mb(&self) -> u32 {
+        self.settings.soloist_cache_mb.filter(|m| CACHE_SIZES.contains(m)).unwrap_or(CACHE_SIZES[0])
+    }
+
     fn engine_status(&self) {
-        let (name, status) = match &self.engine {
-            Engine::None => (
-                "brak",
-                self.engine_error.clone().unwrap_or_else(|| crate::i18n::tr("Odtwarzacz nie jest uruchomiony").to_string()),
-            ),
-            Engine::Soloist(st) => ("Spotify Soloist", st.status.clone()),
+        let (state, status) = match &self.engine {
+            Engine::None => match &self.engine_error {
+                Some(e) => (self.engine_error_state, e.clone()),
+                None => (EngineState::Stopped, crate::i18n::tr("Odtwarzacz nie jest uruchomiony").to_string()),
+            },
+            Engine::Soloist(st) => {
+                let state = if st.closed {
+                    EngineState::Error
+                } else if st.logged_in {
+                    EngineState::Ready
+                } else if st.auth_seen {
+                    EngineState::NotPaired
+                } else {
+                    EngineState::Starting
+                };
+                (state, st.status.clone())
+            }
         };
         let path = crate::soloist::Soloist::find_exe(self.settings.soloist_path.as_deref())
             .map(|p| p.display().to_string())
             .or_else(|| self.settings.soloist_path.clone())
             .unwrap_or_default();
-        self.send(Event::Engine {
-            name: name.into(),
+        self.send(Event::Engine(EngineInfo {
+            state,
             status: status.into(),
             path: path.into(),
             key_set: self.settings.soloist_key.as_deref().is_some_and(|k| !k.trim().is_empty()),
-        });
+            cache_mb: self.cache_mb(),
+        }));
     }
 
     async fn start_engine(&mut self) {
@@ -391,11 +453,14 @@ impl Backend {
             (Some(_), None) => Some(crate::i18n::trf("Nie znaleziono soloist.exe ({}) – wskaż ścieżkę w Ustawieniach", &[&self.settings.soloist_path.as_deref().unwrap_or("%LOCALAPPDATA%\\rustify\\soloist")])),
             _ => None,
         };
+        self.engine_error_state = if exe.is_none() { EngineState::MissingFile } else { EngineState::MissingKey };
         if let (Some(key), Some(exe)) = (key, exe) {
             let tx = self.cmd_tx.clone();
+            self.engine_gen += 1;
+            let gen_ = self.engine_gen;
             let vol = (self.settings.volume.unwrap_or(u16::MAX / 2) as u32 * 100 / u16::MAX as u32) as u8;
-            let started = crate::soloist::Soloist::start(&exe, key.trim(), &self.dir, vol, move |e| {
-                let _ = tx.send(Cmd::Solo(e));
+            let started = crate::soloist::Soloist::start(&exe, key.trim(), &self.dir, vol, self.cache_mb(), move |e| {
+                let _ = tx.send(Cmd::Solo(gen_, e));
             })
             .await;
             match started {
@@ -408,6 +473,8 @@ impl Backend {
                         expect: None,
                         confirmed: false,
                         status: crate::i18n::tr("Łączenie z Soloist…").into(),
+                        auth_seen: false,
+                        closed: false,
                         neutral: false,
                     });
                     self.engine_status();
@@ -416,6 +483,7 @@ impl Backend {
                 Err(e) => {
                     log::warn!("soloist failed: {e}");
                     self.engine_error = Some(crate::i18n::trf("Soloist nie wystartował: {}", &[&e]));
+                    self.engine_error_state = EngineState::Error;
                 }
             }
         }
@@ -499,6 +567,8 @@ impl Backend {
             SoloEvent::Closed(s) => {
                 if let Engine::Soloist(st) = &mut self.engine {
                     st.status = s.clone();
+                    st.closed = true;
+                    st.logged_in = false;
                 }
                 self.playing = false;
                 if self.engine_restarts < 3 {
@@ -524,6 +594,7 @@ impl Backend {
         match kind.as_str() {
             "auth_state" => {
                 st.logged_in = v.get("logged_in").and_then(|b| b.as_bool()).unwrap_or(false);
+                st.auth_seen = true;
                 st.active = v.get("is_active").and_then(|b| b.as_bool()).unwrap_or(false);
                 if st.logged_in {
                     self.engine_restarts = 0;
@@ -1015,8 +1086,14 @@ impl Backend {
                     }
                 });
             }
+            Cmd::SetSoloistCache(mb) => {
+                self.settings.soloist_cache_mb = Some(mb);
+                self.save_settings();
+                self.engine_status();
+            }
             Cmd::ConfigureSoloist { path, key } => {
-                self.settings.soloist_path = Some(path).filter(|p| !p.trim().is_empty());
+                let path = path.trim().trim_matches('"').trim().to_string();
+                self.settings.soloist_path = Some(path).filter(|p| !p.is_empty());
                 if !key.trim().is_empty() {
                     self.settings.soloist_key = Some(key.trim().to_string());
                 }
@@ -1027,7 +1104,11 @@ impl Backend {
                     self.engine_status();
                 }
             }
-            Cmd::Solo(e) => self.on_solo(e),
+            Cmd::Solo(gen_, e) => {
+                if gen_ == self.engine_gen {
+                    self.on_solo(e);
+                }
+            }
             Cmd::Pause => self.e_pause(),
             Cmd::SetLanguage(code) => {
                 self.settings.language = Some(code);

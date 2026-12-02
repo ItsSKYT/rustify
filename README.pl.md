@@ -164,8 +164,12 @@ a wypchnięcie tagu, np. `v0.1.0`, tworzy szkic wydania z gotowymi paczkami.
 
 1. Uruchom Rustify i kliknij **Zaloguj się przez Spotify**. Przeglądarka otworzy
    zwykłą stronę logowania Spotify, a Rustify odbierze wynik na `127.0.0.1:8898`.
-2. Otwórz **Ustawienia** (⚙️), wklej klucz API Soloist i kliknij **Zapisz i uruchom**.
-   Tam też zmienisz język interfejsu.
+2. Otwórz **Ustawienia** (⚙️). W sekcji **Odtwarzanie (Soloist)** wskaż program Soloist
+   (**Wybierz plik…** albo **Wykryj automatycznie**), wklej klucz API (**Wklej**) i kliknij
+   **Zapisz i uruchom ponownie odtwarzacz**. Gdy wszystko działa, plakietka stanu zmieni się na
+   zieloną (**Gotowy**); jeśli nie, przyczyna pojawi się od razu pod spodem. W Ustawieniach
+   zmienisz też rozmiar pamięci podręcznej (300 MB – 5 GB), język interfejsu, konto i otworzysz
+   folder danych.
 3. **Sparuj jednorazowo:** otwórz Spotify na telefonie lub komputerze w tej samej sieci,
    dotknij ikony urządzeń i wybierz **„Rustify”**. Soloist zapamięta sesję.
 
@@ -196,7 +200,7 @@ Wszystko zostaje na Twoim komputerze: w `%LOCALAPPDATA%\rustify\` (Windows),
 | `settings.json` | Token odświeżania, nazwa użytkownika, głośność, język, ścieżka Soloist i **klucz API**. Traktuj jak hasło. |
 | `rustify.log` | Log ostatniego uruchomienia (bez tokenów i tekstów piosenek) |
 | `soloist\` | Twoja paczka Soloist |
-| `soloist-data\`, `soloist-cache\` | Sparowana sesja Soloist i jego pamięć podręczna audio (do 300 MB) |
+| `soloist-data\`, `soloist-cache\` | Sparowana sesja Soloist i jego pamięć podręczna audio (domyślnie 300 MB, do 5 GB w Ustawieniach) |
 
 Wylogowanie z Rustify usuwa zapisany token odświeżania.
 
@@ -224,7 +228,7 @@ Wylogowanie z Rustify usuwa zapisany token odświeżania.
 
 | Problem | Rozwiązanie |
 |---|---|
-| Pasek „Sparuj jednorazowo…” nie znika | Wybierz **Rustify** na liście urządzeń Spotify na innym urządzeniu w **tej samej sieci**. Jeśli go tam nie ma, zezwól `soloist.exe` na dostęp w Zaporze Windows (sieci prywatne). |
+| Stan „Nie sparowany” / pasek „Sparuj jednorazowo…” nie znika | Wybierz **Rustify** na liście urządzeń Spotify na innym urządzeniu w **tej samej sieci**. Jeśli go tam nie ma, zezwól `soloist.exe` na dostęp w Zaporze Windows (sieci prywatne). |
 | „Kompilacja Soloist wygasła” | Pobierz nową wersję Soloist (co 90 dni). |
 | Nic nie gra, nie ma paska | Otwórz Ustawienia: tam widać, dlaczego odtwarzacz nie działa (brak klucza, nie znaleziono pliku…). |
 | Port 8898 zajęty przy logowaniu | Zamknij inne programy logujące się do Spotify przez przeglądarkę i spróbuj ponownie. |

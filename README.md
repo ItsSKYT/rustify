@@ -164,8 +164,11 @@ like `v0.1.0` publishes a draft release with ready-made packages.
 
 1. Start Rustify and click **Log in with Spotify**. Your browser opens the normal
    Spotify login page, and Rustify receives the result on `127.0.0.1:8898`.
-2. Open **Settings** (⚙️), paste your Soloist API key and press **Save & start**.
-   You can also change the interface language there.
+2. Open **Settings** (⚙️). Under **Playback (Soloist)**, point Rustify at the Soloist program
+   (**Choose file…** or **Detect automatically**), paste your API key (**Paste**) and press
+   **Save and restart the player**. The status badge turns green (**Ready**) when it works;
+   otherwise the reason is shown right there. Settings also has the cache size
+   (300 MB – 5 GB), the interface language, your account and the data folder.
 3. **Pair once:** open Spotify on your phone or PC on the same network, tap the
    devices icon and choose **"Rustify"**. Soloist remembers the session from then on.
 
@@ -196,7 +199,7 @@ Everything stays on your machine, in `%LOCALAPPDATA%\rustify\` (Windows),
 | `settings.json` | Refresh token, username, volume, Soloist path and **API key**. Treat it as a secret. |
 | `rustify.log` | Log of the last run (no tokens, no lyrics) |
 | `soloist\` | Your Soloist download |
-| `soloist-data\`, `soloist-cache\` | Soloist's paired session and its audio cache (300 MB max) |
+| `soloist-data\`, `soloist-cache\` | Soloist's paired session and its audio cache (300 MB by default, up to 5 GB in Settings) |
 
 Logging out from Rustify removes the stored refresh token.
 
@@ -222,7 +225,7 @@ Logging out from Rustify removes the stored refresh token.
 
 | Problem | Fix |
 |---|---|
-| "Pair once…" banner does not go away | Choose **Rustify** in the Spotify devices list on another device in the **same network**. If it is not listed, allow `soloist.exe` through Windows Firewall (private networks). |
+| "Not paired" status / "Pair once…" banner does not go away | Choose **Rustify** in the Spotify devices list on another device in the **same network**. If it is not listed, allow `soloist.exe` through Windows Firewall (private networks). |
 | "The Soloist build has expired" | Download a fresh Soloist build (every 90 days). |
 | Nothing plays, no banner | Open Settings: it shows why the player is not running (missing key, file not found…). |
 | Port 8898 busy at login | Close other apps that log in to Spotify through a browser and retry. |

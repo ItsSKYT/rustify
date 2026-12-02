@@ -16,7 +16,7 @@ use gpui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::backend::{AuthStatus, Cmd, Event};
+use crate::backend::{AuthStatus, Cmd, EngineInfo, EngineState, Event};
 use crate::icons::Icon;
 use crate::input::{InputEvent, TextInput};
 use crate::model::*;
@@ -97,7 +97,14 @@ pub struct Rustify {
     _tasks: Vec<Task<()>>,
     solo_path: Entity<TextInput>,
     solo_key: Entity<TextInput>,
-    engine: (Str, Str, Str, bool),
+    engine: EngineInfo,
+    /// Settings: the saved key is being replaced.
+    key_editing: bool,
+    /// Settings: validation messages and the result of "Save and restart".
+    path_error: Option<Str>,
+    key_error: Option<Str>,
+    save_result: Option<(bool, Str)>,
+    save_pending: bool,
     /// Width available to page content (computed from the window each frame).
     content_w: f32,
     /// Shelves the user expanded with "Pokaż wszystko".
@@ -173,7 +180,11 @@ impl Rustify {
         let list_filter = cx.new(|cx| TextInput::new(crate::i18n::tr("Szukaj w playliście"), cx));
         let rename_input = cx.new(|cx| TextInput::new(crate::i18n::tr("Nowa nazwa playlisty"), cx));
         let solo_path = cx.new(|cx| TextInput::new(crate::i18n::tr("Puste = wykryj automatycznie"), cx));
-        let solo_key = cx.new(|cx| TextInput::new(crate::i18n::tr("Klucz API Soloist (zostaw puste, aby nie zmieniać)"), cx));
+        let solo_key = cx.new(|cx| {
+            let mut i = TextInput::new(crate::i18n::tr("Wklej klucz API Soloist"), cx);
+            i.set_masked(true, cx);
+            i
+        });
         let sub = cx.subscribe(&search, |this, input, ev: &InputEvent, cx| {
             let q = input.read(cx).content.trim().to_string();
             match ev {
@@ -277,7 +288,12 @@ impl Rustify {
             _tasks: vec![pump, tick],
             solo_path,
             solo_key,
-            engine: ("".into(), "".into(), "".into(), false),
+            engine: EngineInfo::default(),
+            key_editing: false,
+            path_error: None,
+            key_error: None,
+            save_result: None,
+            save_pending: false,
             content_w: 900.,
             expanded: HashSet::new(),
             ctx_menu: None,
@@ -342,11 +358,27 @@ impl Rustify {
                 self.lyrics.insert(id, data);
                 self.lyrics_line = None;
             }
-            Event::Engine { name, status, path, key_set } => {
-                if self.solo_path.read(cx).content.is_empty() && !path.is_empty() {
+            Event::Engine(info) => {
+                if self.solo_path.read(cx).content.is_empty() && !info.path.is_empty() {
+                    let path = info.path.clone();
                     self.solo_path.update(cx, |i, cx| i.set_text(&path, cx));
                 }
-                self.engine = (name, status, path, key_set);
+                if self.save_pending {
+                    let result = match info.state {
+                        EngineState::Starting => None,
+                        EngineState::Stopped => Some((true, crate::i18n::tr("Zapisano. Odtwarzacz uruchomi się po zalogowaniu.").into())),
+                        EngineState::Ready => Some((true, crate::i18n::tr("Zapisano. Odtwarzacz działa.").into())),
+                        EngineState::NotPaired => Some((true, crate::i18n::tr("Zapisano. Odtwarzacz działa – sparuj go z kontem (kroki poniżej).").into())),
+                        EngineState::MissingFile | EngineState::MissingKey | EngineState::Error => Some((false, info.status.clone())),
+                    };
+                    if let Some(r) = result {
+                        self.save_result = Some(r);
+                        // Soloist reports "not logged in" for a moment before "ready": keep
+                        // listening so a later Ready replaces the pairing hint.
+                        self.save_pending = info.state == EngineState::NotPaired;
+                    }
+                }
+                self.engine = info;
             }
             Event::Error(e) => {
                 log::warn!("{e}");
@@ -2417,7 +2449,7 @@ impl Rustify {
         self.list_filter.update(cx, |i, cx| i.set_placeholder(tr("Szukaj w playliście"), cx));
         self.rename_input.update(cx, |i, cx| i.set_placeholder(tr("Nowa nazwa playlisty"), cx));
         self.solo_path.update(cx, |i, cx| i.set_placeholder(tr("Puste = wykryj automatycznie"), cx));
-        self.solo_key.update(cx, |i, cx| i.set_placeholder(tr("Klucz API Soloist (zostaw puste, aby nie zmieniać)"), cx));
+        self.solo_key.update(cx, |i, cx| i.set_placeholder(tr("Wklej klucz API Soloist"), cx));
         // Page subtitles ("12 songs", "Playlist • …") come translated from the backend: reload.
         self.pages.clear();
         self.send(Cmd::Load(Route::Home));
@@ -2551,33 +2583,400 @@ impl Rustify {
         page.into_any_element()
     }
 
+    /// Small secondary button used on the Settings page.
+    fn settings_btn(id: impl Into<SharedString>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(gpui::ElementId::Name(id.into()))
+            .flex_shrink_0()
+            .px(px(14.))
+            .py(px(7.))
+            .rounded_full()
+            .border_1()
+            .border_color(c(0x5a5a5a))
+            .text_size(px(13.))
+            .font_weight(FontWeight::BOLD)
+            .cursor_pointer()
+            .hover(|s| s.border_color(c(TEXT)).bg(c(HOVER)))
+            .child(label.into())
+    }
+
+    /// A rounded card holding one Settings section.
+    fn settings_card() -> gpui::Div {
+        div().max_w(px(760.)).p(px(20.)).rounded(px(10.)).bg(c(PANEL)).flex().flex_col().gap(px(14.))
+    }
+
+    /// Text field frame (input plus optional buttons on the right).
+    fn settings_field(input: Entity<TextInput>, error: bool) -> gpui::Div {
+        div()
+            .h(px(40.))
+            .pl(px(12.))
+            .pr(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .bg(c(ELEV))
+            .border_1()
+            .border_color(c(if error { 0xe5534b } else { 0x3a3a3a }))
+            .child(div().flex().flex_1().min_w_0().overflow_hidden().child(input))
+    }
+
+    /// Checks the Settings fields, then saves them and restarts the player.
+    fn save_soloist(&mut self, cx: &mut Context<Self>) {
+        use crate::i18n::tr;
+        let path = self.solo_path.read(cx).content.trim().trim_matches('"').trim().to_string();
+        let key = self.solo_key.read(cx).content.trim().to_string();
+        self.path_error = None;
+        self.key_error = None;
+        self.save_result = None;
+        if path.is_empty() {
+            if crate::soloist::Soloist::find_exe(None).is_none() {
+                self.path_error = Some(tr("Nie znaleziono Soloist – wskaż plik programu").into());
+            }
+        } else if !std::path::Path::new(&path).is_file() {
+            self.path_error = Some(tr("Ten plik nie istnieje – sprawdź ścieżkę").into());
+        }
+        let editing_key = !self.engine.key_set || self.key_editing;
+        if editing_key && key.is_empty() {
+            self.key_error = Some(tr("Klucz API nie może być pusty").into());
+        }
+        if self.path_error.is_some() || self.key_error.is_some() {
+            cx.notify();
+            return;
+        }
+        self.solo_path.update(cx, |i, cx| i.set_text(&path, cx));
+        self.send(Cmd::ConfigureSoloist { path, key: if editing_key { key } else { String::new() } });
+        self.solo_key.update(cx, |i, cx| {
+            i.set_text("", cx);
+            i.set_masked(true, cx);
+        });
+        self.key_editing = false;
+        self.save_pending = true;
+        cx.notify();
+    }
+
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let (name, status, _path, key_set) = self.engine.clone();
-        let field = |label: &'static str, input: Entity<TextInput>| {
+        use crate::i18n::tr;
+        let info = self.engine.clone();
+
+        // ---- status badge
+        let (badge, fg, bg) = match info.state {
+            EngineState::Ready => (tr("Gotowy"), 0x1ed760, 0x123b22),
+            EngineState::Starting => (tr("Uruchamianie…"), 0xd0d0d0, 0x2f2f2f),
+            EngineState::Stopped => (tr("Zatrzymany"), 0xd0d0d0, 0x2f2f2f),
+            EngineState::NotPaired => (tr("Nie sparowany"), 0xffc861, 0x3b2a12),
+            EngineState::MissingFile => (tr("Brak pliku"), 0xff7b72, 0x3d1614),
+            EngineState::MissingKey => (tr("Brak klucza"), 0xff7b72, 0x3d1614),
+            EngineState::Error => (tr("Błąd"), 0xff7b72, 0x3d1614),
+        };
+        let status_row = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(div().text_color(c(SUB)).child(tr("Stan odtwarzacza:")))
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(3.))
+                    .rounded_full()
+                    .bg(c(bg))
+                    .text_color(c(fg))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(badge),
+            );
+        let show_detail = !matches!(info.state, EngineState::Ready | EngineState::Starting) && !info.status.is_empty();
+
+        // ---- path field
+        let path_text = self.solo_path.read(cx).content.trim().trim_matches('"').to_string();
+        let live_path_error: Option<Str> = if !path_text.is_empty() && !std::path::Path::new(&path_text).is_file() {
+            Some(tr("Ten plik nie istnieje – sprawdź ścieżkę").into())
+        } else {
+            None
+        };
+        let path_error = live_path_error.or_else(|| self.path_error.clone().filter(|_| path_text.is_empty()));
+        let path_block = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().text_size(px(13.)).text_color(c(SUB)).child(tr("Ścieżka do programu Soloist")))
+            .child(Self::settings_field(self.solo_path.clone(), path_error.is_some()))
+            .children(path_error.map(|e| div().text_size(px(13.)).text_color(c(0xff7b72)).child(e.to_string())))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(Self::settings_btn("pick-soloist", tr("Wybierz plik…")).on_click(cx.listener(|_, _, _, cx| {
+                        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some(crate::i18n::tr("Wybierz").into()),
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(Ok(Some(paths))) = rx.await {
+                                if let Some(p) = paths.into_iter().next() {
+                                    let _ = this.update(cx, |this, cx| {
+                                        let p = p.display().to_string();
+                                        this.solo_path.update(cx, |i, cx| i.set_text(&p, cx));
+                                        this.path_error = None;
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        })
+                        .detach();
+                    })))
+                    .child(Self::settings_btn("detect-soloist", tr("Wykryj automatycznie")).on_click(cx.listener(|this, _, _, cx| {
+                        match crate::soloist::Soloist::find_exe(None) {
+                            Some(p) => {
+                                let p = p.display().to_string();
+                                this.solo_path.update(cx, |i, cx| i.set_text(&p, cx));
+                                this.path_error = None;
+                            }
+                            None => {
+                                this.solo_path.update(cx, |i, cx| i.set_text("", cx));
+                                this.path_error = Some(crate::i18n::tr("Nie znaleziono Soloist – wskaż plik programu").into());
+                            }
+                        }
+                        cx.notify();
+                    }))),
+            );
+
+        // ---- API key
+        let key_block = if info.key_set && !self.key_editing {
             div()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(div().text_size(px(13.)).text_color(c(SUB)).child(label))
+                .child(div().text_size(px(13.)).text_color(c(SUB)).child(tr("Klucz API Soloist")))
                 .child(
                     div()
-                        .h(px(40.))
-                        .px(px(12.))
                         .flex()
                         .items_center()
-                        .rounded(px(6.))
-                        .bg(c(ELEV))
-                        .border_1()
-                        .border_color(c(0x3a3a3a))
-                        .child(input),
+                        .gap(px(12.))
+                        .child(div().text_color(c(0x1ed760)).font_weight(FontWeight::BOLD).child(tr("Klucz zapisany ✓")))
+                        .child(Self::settings_btn("change-key", tr("Zmień")).on_click(cx.listener(|this, _, window, cx| {
+                            this.key_editing = true;
+                            this.key_error = None;
+                            let fh = this.solo_key.read(cx).focus_handle(cx);
+                            window.focus(&fh);
+                            cx.notify();
+                        }))),
                 )
+        } else {
+            let masked = self.solo_key.read(cx).is_masked();
+            let key_empty = self.solo_key.read(cx).content.trim().is_empty();
+            let key_error = self.key_error.clone().filter(|_| key_empty);
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_size(px(13.)).text_color(c(SUB)).child(tr("Klucz API Soloist")))
+                .child(
+                    Self::settings_field(self.solo_key.clone(), key_error.is_some())
+                        .child(
+                            div()
+                                .id("toggle-key")
+                                .flex_shrink_0()
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(4.))
+                                .text_size(px(12.))
+                                .text_color(c(SUB))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(c(TEXT)).bg(c(HOVER)))
+                                .child(if masked { tr("Pokaż") } else { tr("Ukryj") })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.solo_key.update(cx, |i, cx| {
+                                        let m = i.is_masked();
+                                        i.set_masked(!m, cx);
+                                    });
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("paste-key")
+                                .flex_shrink_0()
+                                .px(px(10.))
+                                .py(px(4.))
+                                .rounded(px(4.))
+                                .text_size(px(12.))
+                                .text_color(c(SUB))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(c(TEXT)).bg(c(HOVER)))
+                                .child(tr("Wklej"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                                        let t = t.trim().to_string();
+                                        this.solo_key.update(cx, |i, cx| i.set_text(&t, cx));
+                                        this.key_error = None;
+                                    }
+                                    let fh = this.solo_key.read(cx).focus_handle(cx);
+                                    window.focus(&fh);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .children(key_error.map(|e| div().text_size(px(13.)).text_color(c(0xff7b72)).child(e.to_string())))
+                .when(info.key_set, |d| {
+                    d.child(div().flex().child(Self::settings_btn("cancel-key", tr("Anuluj")).on_click(cx.listener(|this, _, _, cx| {
+                        this.key_editing = false;
+                        this.key_error = None;
+                        this.solo_key.update(cx, |i, cx| i.set_text("", cx));
+                        cx.notify();
+                    }))))
+                })
         };
+
+        // ---- save button + persistent result
+        let save_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .id("save-soloist")
+                    .px(px(20.))
+                    .py(px(10.))
+                    .rounded_full()
+                    .bg(c(ACCENT))
+                    .text_color(c(BG))
+                    .font_weight(FontWeight::BOLD)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(0xff8a52)))
+                    .child(tr("Zapisz i uruchom ponownie odtwarzacz"))
+                    .on_click(cx.listener(|this, _, _, cx| this.save_soloist(cx))),
+            )
+            .child(Self::settings_btn("soloist-site", tr("Otwórz stronę Soloist")).on_click(cx.listener(|_, _, _, cx| {
+                cx.open_url("https://developer.spotify.com/documentation/soloist");
+            })));
+        let result: Option<gpui::Div> = if self.save_pending && self.save_result.is_none() {
+            Some(div().text_color(c(SUB)).child(tr("Uruchamianie odtwarzacza…")))
+        } else {
+            self.save_result.clone().map(|(ok, msg)| {
+                div()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(c(if ok { 0x1ed760 } else { 0xe5534b }))
+                    .bg(c(if ok { 0x10291a } else { 0x2d1211 }))
+                    .text_color(c(if ok { 0x9ff0bb } else { 0xffb3ad }))
+                    .text_size(px(13.))
+                    .child(format!("{} {}", if ok { "✓" } else { "✕" }, msg))
+            })
+        };
+
+        // ---- pairing steps
+        let steps = [
+            tr("Pobierz Soloist dla swojego systemu i wygeneruj klucz API (przycisk „Otwórz stronę Soloist”)."),
+            tr("Wskaż plik programu, wklej klucz i kliknij „Zapisz i uruchom ponownie odtwarzacz”."),
+            tr("Otwórz Spotify na telefonie lub komputerze w tej samej sieci."),
+            tr("Kliknij ikonę urządzeń i wybierz „Rustify”. Stan zmieni się na „Gotowy”."),
+            tr("Parowanie robisz tylko raz – sesja zostanie zapamiętana."),
+        ];
+        let steps_block = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().font_weight(FontWeight::BOLD).child(tr("Jak sparować Rustify ze Spotify")))
+            .children(steps.iter().enumerate().map(|(i, t)| {
+                div()
+                    .flex()
+                    .gap(px(10.))
+                    .text_size(px(13.))
+                    .text_color(c(SUB))
+                    .child(div().flex_shrink_0().w(px(18.)).text_color(c(ACCENT)).font_weight(FontWeight::BOLD).child(format!("{}.", i + 1)))
+                    .child(div().flex_1().child(*t))
+            }));
+
+        // ---- cache size
+        let cache = div().flex().flex_wrap().gap(px(8.)).children(crate::backend::CACHE_SIZES.iter().map(|&mb| {
+            let on = mb == info.cache_mb;
+            let label = if mb >= 1024 { format!("{} GB", mb / 1024) } else { format!("{mb} MB") };
+            div()
+                .id(SharedString::from(format!("cache-{mb}")))
+                .px(px(16.))
+                .py(px(8.))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(c(if on { TEXT } else { 0x2a2a2a }))
+                .text_color(c(if on { BG } else { TEXT }))
+                .hover(move |s| if on { s } else { s.bg(c(0x3a3a3a)) })
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.engine.cache_mb = mb;
+                    this.send(Cmd::SetSoloistCache(mb));
+                    cx.notify();
+                }))
+        }));
+
+        // ---- info
+        let data_dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("rustify");
+        let data_dir_text = data_dir.display().to_string();
+        let info_row = |label: &'static str, value: gpui::AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(div().w(px(150.)).flex_shrink_0().text_color(c(SUB)).child(label))
+                .child(value)
+        };
+
         self.scroll_page("settings")
-            .child(div().text_size(px(32.)).font_weight(FontWeight::BOLD).mt(px(8.)).child(crate::i18n::tr("Ustawienia")))
-            .child(Self::section_title(crate::i18n::tr("Język")))
+            .child(div().text_size(px(32.)).font_weight(FontWeight::BOLD).mt(px(8.)).child(tr("Ustawienia")))
+            // ---------------------------------------------------------------- account
+            .child(Self::section_title(tr("Konto")))
+            .child(
+                Self::settings_card().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().text_size(px(13.)).text_color(c(SUB)).child(tr("Zalogowano jako")))
+                                .child(div().font_weight(FontWeight::BOLD).child(if self.user.is_empty() { "—".to_string() } else { self.user.to_string() })),
+                        )
+                        .child(Self::settings_btn("logout-settings", tr("Wyloguj")).on_click(cx.listener(|this, _, _, _| this.send(Cmd::Logout)))),
+                ),
+            )
+            // ---------------------------------------------------------------- playback
+            .child(Self::section_title(tr("Odtwarzanie (Soloist)")))
+            .child(
+                Self::settings_card()
+                    .child(div().text_color(c(SUB)).text_size(px(13.)).child(tr(
+                        "Soloist to oficjalny odtwarzacz Spotify bez interfejsu. Rustify uruchamia go w tle i nim steruje.",
+                    )))
+                    .child(status_row)
+                    .when(show_detail, |d| d.child(div().text_size(px(13.)).text_color(c(fg)).child(info.status.to_string())))
+                    .child(path_block)
+                    .child(key_block)
+                    .child(save_row)
+                    .children(result)
+                    .child(div().h(px(1.)).bg(c(0x2a2a2a)))
+                    .child(steps_block),
+            )
+            // ---------------------------------------------------------------- cache
+            .child(Self::section_title(tr("Pamięć podręczna")))
+            .child(
+                Self::settings_card()
+                    .child(div().text_color(c(SUB)).text_size(px(13.)).child(tr(
+                        "Ile miejsca na dysku Soloist może zająć na zapisane utwory. Zmiana działa po ponownym uruchomieniu odtwarzacza.",
+                    )))
+                    .child(cache),
+            )
+            // ---------------------------------------------------------------- language
+            .child(Self::section_title(tr("Język")))
             .child({
                 let current = crate::i18n::current();
-                div().flex().flex_wrap().gap(px(8.)).children(crate::i18n::Lang::ALL.iter().map(|&lang| {
+                Self::settings_card().child(div().flex().flex_wrap().gap(px(8.)).children(crate::i18n::Lang::ALL.iter().map(|&lang| {
                     let on = lang == current;
                     div()
                         .id(SharedString::from(format!("lang-{}", lang.code())))
@@ -2590,61 +2989,41 @@ impl Rustify {
                         .hover(move |s| if on { s } else { s.bg(c(0x3a3a3a)) })
                         .child(lang.native_name())
                         .on_click(cx.listener(move |this, _, _, cx| this.set_language(lang, cx)))
-                }))
+                })))
             })
-            .child(Self::section_title(crate::i18n::tr("Silnik odtwarzania")))
+            // ---------------------------------------------------------------- about
+            .child(Self::section_title(tr("Informacje")))
             .child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(c(ELEV))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(div().font_weight(FontWeight::BOLD).child(crate::i18n::trf("Aktywny: {}", &[&name])))
-                    .child(div().text_color(c(SUB)).child(status.to_string())),
-            )
-            .child(Self::section_title("Spotify Soloist"))
-            .child(
-                div()
-                    .max_w(px(720.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(div().text_color(c(SUB)).text_size(px(13.)).child(
-                        crate::i18n::tr("Soloist to oficjalny odtwarzacz Spotify bez interfejsu. Rustify uruchamia go w tle i nim steruje. Pobierz Soloist dla swojego systemu i wygeneruj klucz na developer.spotify.com/documentation/soloist."),
-                    ))
-                    .child(field(crate::i18n::tr("Ścieżka do programu Soloist"), self.solo_path.clone()))
-                    .child(field(
-                        if key_set { crate::i18n::tr("Klucz API: zapisany ✓ (wpisz nowy tylko, jeśli chcesz go zmienić)") } else { crate::i18n::tr("Klucz API: brak") },
-                        self.solo_key.clone(),
-                    ))
-                    .child(
+                Self::settings_card()
+                    .child(info_row(tr("Wersja"), div().child(format!("Rustify {}", env!("CARGO_PKG_VERSION"))).into_any_element()))
+                    .child(info_row(
+                        "GitHub",
                         div()
-                            .id("save-soloist")
-                            .w(px(220.))
-                            .px(px(20.))
-                            .py(px(10.))
-                            .rounded_full()
-                            .bg(c(ACCENT))
-                            .text_color(c(BG))
-                            .font_weight(FontWeight::BOLD)
+                            .id("github-link")
+                            .text_color(c(ACCENT))
                             .cursor_pointer()
-                            .hover(|s| s.bg(c(0xff8a52)))
-                            .child(crate::i18n::tr("Zapisz i uruchom"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let path = this.solo_path.read(cx).content.to_string();
-                                let key = this.solo_key.read(cx).content.to_string();
-                                this.solo_key.update(cx, |i, cx| i.set_text("", cx));
-                                this.send(Cmd::ConfigureSoloist { path, key });
-                                this.error = Some((crate::i18n::tr("Uruchamiam Soloist…").into(), Instant::now()));
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().text_color(c(SUB)).text_size(px(13.)).child(
-                        crate::i18n::tr("Pierwsze uruchomienie: otwórz Spotify na telefonie lub innym urządzeniu w tej samej sieci, kliknij ikonę urządzeń i wybierz „Rustify”. Sesja zostanie zapamiętana."),
+                            .hover(|s| s.underline())
+                            .child("github.com/ItsSKYT/rustify")
+                            .on_click(cx.listener(|_, _, _, cx| cx.open_url("https://github.com/ItsSKYT/rustify")))
+                            .into_any_element(),
+                    ))
+                    .child(info_row(tr("Licencja"), div().child("GPL-3.0").into_any_element()))
+                    .child(info_row(
+                        tr("Folder danych"),
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(data_dir_text))
+                            .child(Self::settings_btn("open-data-dir", tr("Otwórz folder")).on_click(cx.listener(move |_, _, _, cx| {
+                                cx.open_with_system(&data_dir);
+                            })))
+                            .into_any_element(),
                     )),
             )
+            .child(div().h(px(24.)))
             .into_any_element()
     }
 
@@ -3164,7 +3543,7 @@ impl Render for Rustify {
                         ),
                 )
             })
-            .when(&*self.engine.1 == crate::i18n::tr("Sparuj jednorazowo: otwórz Spotify (telefon lub PC w tej samej sieci), kliknij ikonę urządzeń i wybierz „Rustify”"), |d| {
+            .when(self.engine.state == EngineState::NotPaired, |d| {
                 d.child(
                     div()
                         .flex_shrink_0()
@@ -3173,7 +3552,7 @@ impl Render for Rustify {
                         .bg(c(0x3b2a12))
                         .text_color(c(0xffd28a))
                         .text_size(px(13.))
-                        .child(self.engine.1.to_string()),
+                        .child(self.engine.status.to_string()),
                 )
             })
             .child(player)

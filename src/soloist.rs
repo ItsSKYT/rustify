@@ -57,6 +57,7 @@ impl Soloist {
         api_key: &str,
         base_dir: &Path,
         volume: u8,
+        cache_mb: u32,
         events: impl Fn(SoloEvent) + Send + Sync + 'static,
     ) -> Result<Self> {
         let data = base_dir.join("soloist-data");
@@ -82,7 +83,7 @@ impl Soloist {
             .arg("--cache-dir")
             .arg(&cache)
             .arg("--cache-size")
-            .arg("300")
+            .arg(cache_mb.to_string())
             .arg("--initial-volume")
             .arg(volume.to_string())
             .arg("--ws")
