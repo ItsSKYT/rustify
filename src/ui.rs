@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels,
     SharedString, Subscription, Task, UniformListScrollHandle, Window, actions, canvas, div, img,
-    prelude::*, px, relative, rgb, svg, uniform_list, ScrollStrategy, Animation, AnimationExt as _, ease_in_out, ease_out_quint,
+    prelude::*, px, relative, rgb, svg, uniform_list, ScrollStrategy, WindowBounds, Animation, AnimationExt as _, ease_in_out, ease_out_quint,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -131,6 +131,13 @@ pub struct Rustify {
     in_playlist: HashSet<Str>,
     friends: Vec<FriendActivity>,
     show_friends: bool,
+    devices: Vec<ConnectDevice>,
+    show_devices: bool,
+    /// Playlist sort: 0 custom order, 1 title, 2 artist, 3 album, 4 duration.
+    sort_mode: u8,
+    /// Window placement seen last frame / last saved (saved once it stops changing).
+    win_seen: Option<([f32; 4], bool)>,
+    win_saved: Option<([f32; 4], bool)>,
 }
 
 /// Payload while dragging a track row.
@@ -212,6 +219,16 @@ impl Rustify {
                     if this.show_friends && this.ticks % 240 == 0 {
                         this.send(Cmd::LoadFriends);
                     }
+                    if this.show_devices && this.ticks % 40 == 0 {
+                        this.send(Cmd::LoadDevices);
+                    }
+                    // Save the window placement once per ~2 s when it changed.
+                    if this.ticks % 8 == 0 && this.win_seen.is_some() && this.win_seen != this.win_saved {
+                        if let Some((rect, max)) = this.win_seen {
+                            this.send(Cmd::SaveWindow(rect, max));
+                        }
+                        this.win_saved = this.win_seen;
+                    }
                     // Progress bar: once a second. Lyrics view: every tick (line highlight).
                     let mut dirty = this.playback.playing && (this.route == Route::Lyrics || this.ticks % 4 == 0);
                     if let Some((_, at)) = &this.error {
@@ -281,6 +298,11 @@ impl Rustify {
             in_playlist: HashSet::new(),
             friends: Vec::new(),
             show_friends: false,
+            devices: Vec::new(),
+            show_devices: false,
+            sort_mode: 0,
+            win_seen: None,
+            win_saved: None,
         }
     }
 
@@ -304,6 +326,7 @@ impl Rustify {
             }
             Event::User(u) => self.user = u,
             Event::Friends(f) => self.friends = f,
+            Event::Devices(d) => self.devices = d,
             Event::LibraryIndex { liked, in_playlists } => {
                 // The index is authoritative for "liked"; explicit toggles arrive later anyway.
                 self.saved.retain(|_, v| !*v);
@@ -345,6 +368,11 @@ impl Rustify {
             }
             Event::Saved(id, s) => {
                 self.saved.insert(id, s);
+                // The cached Liked Songs page is now out of date.
+                self.pages.remove(&Route::Liked);
+                if self.route == Route::Liked {
+                    self.send(Cmd::Load(Route::Liked));
+                }
             }
             Event::Image(key, pixels) => {
                 let state = match pixels.and_then(|(w, h, data)| image::RgbaImage::from_raw(w, h, data)) {
@@ -448,6 +476,7 @@ impl Rustify {
         self.fwd.clear();
         self.renaming = false;
         self.filtered = None;
+        self.sort_mode = 0;
         self.ensure_loaded(&route);
         self.list_scroll = UniformListScrollHandle::new();
         cx.notify();
@@ -727,7 +756,8 @@ impl Rustify {
                     .flex_col()
                     .gap(px(4.))
                     .child(self.nav_item("nav-home", Icon::home, crate::i18n::tr("Strona główna"), Route::Home, cx))
-                    .child(self.nav_item("nav-search", Icon::search, crate::i18n::tr("Szukaj"), Route::Search, cx)),
+                    .child(self.nav_item("nav-search", Icon::search, crate::i18n::tr("Szukaj"), Route::Search, cx))
+                    .child(self.nav_item("nav-dj", Icon::dj, crate::i18n::tr("DJ"), Route::Dj, cx)),
             )
             .child(
                 div()
@@ -858,6 +888,7 @@ impl Rustify {
                     if this.show_friends {
                         this.show_queue = false;
                         this.show_now_playing = false;
+                        this.show_devices = false;
                         this.send(Cmd::LoadFriends);
                     }
                 },
@@ -1564,20 +1595,29 @@ impl Rustify {
             }));
         // Filter ("Szukaj w playliście").
         let q = self.list_filter.read(cx).content.trim().to_lowercase();
-        self.filtered = if q.is_empty() {
+        self.filtered = if q.is_empty() && self.sort_mode == 0 {
             None
         } else {
-            Some(Arc::new(
-                p.tracks
-                    .iter()
-                    .filter(|t| {
-                        t.name.to_lowercase().contains(&q)
-                            || t.artists.to_lowercase().contains(&q)
-                            || t.album.to_lowercase().contains(&q)
-                    })
-                    .cloned()
-                    .collect(),
-            ))
+            let mut v: Vec<Track> = p
+                .tracks
+                .iter()
+                .filter(|t| {
+                    q.is_empty()
+                        || t.name.to_lowercase().contains(&q)
+                        || t.artists.to_lowercase().contains(&q)
+                        || t.album.to_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            let key = |s: &str| s.to_lowercase();
+            match self.sort_mode {
+                1 => v.sort_by_key(|t| key(&t.name)),
+                2 => v.sort_by(|a, b| key(&a.artists).cmp(&key(&b.artists)).then(key(&a.album).cmp(&key(&b.album)))),
+                3 => v.sort_by(|a, b| key(&a.album).cmp(&key(&b.album)).then(key(&a.name).cmp(&key(&b.name)))),
+                4 => v.sort_by_key(|t| t.duration_ms),
+                _ => {}
+            }
+            Some(Arc::new(v))
         };
         let own = matches!(&route, Route::Playlist(id) if self.is_own_playlist(id));
         self.drag_enabled = own && self.filtered.is_none();
@@ -1585,7 +1625,6 @@ impl Rustify {
         let count = self.filtered.as_ref().map(|f| f.len()).unwrap_or(count);
 
         let filter_box = div()
-            .ml_auto()
             .w(px(240.))
             .h(px(34.))
             .px(px(10.))
@@ -1674,7 +1713,30 @@ impl Rustify {
                     );
             }
         }
-        let controls = controls.child(filter_box);
+        let sort_label = match self.sort_mode {
+            1 => crate::i18n::tr("Tytuł"),
+            2 => crate::i18n::tr("Wykonawca"),
+            3 => crate::i18n::tr("Album"),
+            4 => crate::i18n::tr("Czas"),
+            _ => crate::i18n::tr("Własna kolejność"),
+        };
+        let sort_chip = div()
+            .id("sort")
+            .ml_auto()
+            .flex_shrink_0()
+            .px(px(12.))
+            .py(px(6.))
+            .rounded_full()
+            .text_size(px(13.))
+            .text_color(c(if self.sort_mode == 0 { SUB } else { ACCENT }))
+            .cursor_pointer()
+            .hover(|x| x.bg(c(HOVER)))
+            .child(crate::i18n::trf("Sortuj: {}", &[&sort_label]))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sort_mode = (this.sort_mode + 1) % 5;
+                cx.notify();
+            }));
+        let controls = controls.child(sort_chip).child(filter_box.ml(px(8.)));
 
         let list_route = route.clone();
         let list = uniform_list(
@@ -1799,6 +1861,7 @@ impl Rustify {
 
     fn queue_row(&mut self, i: usize, t: &Track, cx: &mut Context<Self>) -> AnyElement {
         let cover = self.cover(&t.image, 40., false, Icon::music);
+        let rec = self.playback.recommended.iter().any(|r| r == &t.id);
         div()
             .id(("q", i))
             .flex()
@@ -1814,8 +1877,20 @@ impl Rustify {
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .child(div().truncate().child(t.name.to_string()))
-                    .child(div().truncate().text_size(px(12.)).text_color(c(SUB)).child(t.artists.to_string())),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .min_w_0()
+                            .when(rec, |d| d.child(svg().path(Icon::smart_shuffle.path()).size(px(13.)).flex_shrink_0().text_color(c(ACCENT))))
+                            .child(div().truncate().child(t.name.to_string())),
+                    )
+                    .child(div().truncate().text_size(px(12.)).text_color(c(SUB)).child(if rec {
+                        format!("{} • {}", crate::i18n::tr("Rekomendacja"), t.artists)
+                    } else {
+                        t.artists.to_string()
+                    })),
             )
             .on_click(cx.listener(move |this, _, _, _| this.send(Cmd::JumpInQueue(i))))
             .into_any_element()
@@ -1863,14 +1938,35 @@ impl Rustify {
         }
         let mut idx = 0;
         if !p.user_queue.is_empty() {
-            col = col.child(div().mt(px(12.)).font_weight(FontWeight::BOLD).child(crate::i18n::tr("Następne w kolejce")));
+            col = col.child(
+                div()
+                    .mt(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_weight(FontWeight::BOLD).child(crate::i18n::tr("Następne w kolejce")))
+                    .child(
+                        div()
+                            .id("clear-queue")
+                            .text_size(px(13.))
+                            .text_color(c(SUB))
+                            .cursor_pointer()
+                            .hover(|x| x.text_color(c(TEXT)).underline())
+                            .child(crate::i18n::tr("Wyczyść"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.send(Cmd::ClearQueue);
+                                this.playback.user_queue.clear();
+                                cx.notify();
+                            })),
+                    ),
+            );
             for t in &p.user_queue {
                 col = col.child(self.queue_row(idx, t, cx));
                 idx += 1;
             }
         }
         if !p.upcoming.is_empty() {
-            col = col.child(div().mt(px(12.)).font_weight(FontWeight::BOLD).truncate().child(crate::i18n::trf("Następne z: {}", &[&p.context_name.as_deref().unwrap_or(crate::i18n::tr("kolejki"))])));
+            col = col.child(div().mt(px(12.)).font_weight(FontWeight::BOLD).truncate().child(crate::i18n::trf("Następne z: {}", &[&p.context_name.as_deref().unwrap_or(if p.native { "Spotify" } else { crate::i18n::tr("kolejki") })])));
             for t in &p.upcoming {
                 col = col.child(self.queue_row(idx, t, cx));
                 idx += 1;
@@ -2131,6 +2227,85 @@ impl Rustify {
         col.into_any_element()
     }
 
+    fn render_devices(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let devices = self.devices.clone();
+        let icon_for = |kind: &str| match kind {
+            "SMARTPHONE" | "TABLET" => Icon::phone,
+            "SPEAKER" | "AVR" | "STB" | "AUDIO_DONGLE" => Icon::speaker,
+            "TV" | "CAST_VIDEO" | "GAME_CONSOLE" => Icon::tv,
+            _ => Icon::computer,
+        };
+        let mut col = div()
+            .id("devices")
+            .w(px(320.))
+            .flex_shrink_0()
+            .bg(c(PANEL))
+            .rounded(px(8.))
+            .p(px(16.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().font_weight(FontWeight::BOLD).text_size(px(18.)).child(crate::i18n::tr("Połącz z urządzeniem")))
+                    .child(self.icon_btn("close-devices", Icon::close, 18., SUB, cx, |this, _| this.show_devices = false)),
+            );
+        if devices.is_empty() {
+            col = col.child(div().mt(px(12.)).text_color(c(SUB)).text_size(px(13.)).child(crate::i18n::tr(
+                "Brak innych urządzeń. Otwórz Spotify na telefonie lub komputerze zalogowanym na to samo konto.",
+            )));
+        }
+        for (i, d) in devices.iter().enumerate() {
+            let this_device = &*d.name == "Rustify";
+            let id = d.id.clone();
+            let label = if this_device {
+                format!("{} ({})", d.name, crate::i18n::tr("To urządzenie"))
+            } else {
+                d.name.to_string()
+            };
+            col = col.child(
+                div()
+                    .id(("device", i))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(d.is_active, |x| x.bg(c(0x23201d)))
+                    .hover(|x| x.bg(c(HOVER)))
+                    .child(
+                        svg()
+                            .path(icon_for(&d.kind).path())
+                            .size(px(26.))
+                            .flex_shrink_0()
+                            .text_color(c(if d.is_active { ACCENT } else { SUB })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(div().truncate().text_color(c(if d.is_active { ACCENT } else { TEXT })).child(label))
+                            .child(div().text_size(px(12.)).text_color(c(SUB)).child(if d.is_active {
+                                crate::i18n::tr("Odtwarzanie").to_string()
+                            } else {
+                                d.volume.map(|v| format!("{v}%")).unwrap_or_default()
+                            })),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(Cmd::TransferTo(id.clone()));
+                        cx.notify();
+                    })),
+            );
+        }
+        col.into_any_element()
+    }
+
     fn render_friends(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let friends = self.friends.clone();
         let now_ms = std::time::SystemTime::now()
@@ -2251,6 +2426,129 @@ impl Rustify {
             self.send(Cmd::Load(self.route.clone()));
         }
         cx.notify();
+    }
+
+    fn render_dj(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.playback.clone();
+        let on_air = p.is_dj && p.track.is_some();
+        let button_label = if on_air && p.playing {
+            crate::i18n::tr("Wstrzymaj")
+        } else if on_air {
+            crate::i18n::tr("Wznów")
+        } else {
+            crate::i18n::tr("Uruchom DJ")
+        };
+        let header = div()
+            .flex()
+            .items_end()
+            .gap(px(24.))
+            .p(px(24.))
+            .bg(gpui::linear_gradient(
+                160.,
+                gpui::linear_color_stop(c(0x0f6b73), 0.),
+                gpui::linear_color_stop(c(PANEL), 1.),
+            ))
+            .child(
+                div()
+                    .size(px(192.))
+                    .flex_shrink_0()
+                    .rounded(px(8.))
+                    .bg(gpui::linear_gradient(
+                        135.,
+                        gpui::linear_color_stop(c(0x18c3b0), 0.),
+                        gpui::linear_color_stop(c(0x3b3fd8), 1.),
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(svg().path(Icon::dj.path()).size(px(96.)).text_color(c(TEXT))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .min_w_0()
+                    .child(div().text_size(px(13.)).child(crate::i18n::tr("Playlista")))
+                    .child(div().text_size(px(56.)).font_weight(FontWeight::BOLD).child(crate::i18n::tr("DJ")))
+                    .child(div().text_color(c(0xd6f5f1)).max_w(px(560.)).child(crate::i18n::tr(
+                        "Twój osobisty DJ od Spotify: dobiera muzykę pod Ciebie i zapowiada ją głosem.",
+                    ))),
+            );
+        let button = div()
+            .id("dj-start")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(22.))
+            .py(px(12.))
+            .rounded_full()
+            .bg(c(ACCENT))
+            .text_color(c(BG))
+            .font_weight(FontWeight::BOLD)
+            .cursor_pointer()
+            .hover(|s| s.bg(c(0xff8a52)))
+            .child(
+                svg()
+                    .path(if on_air && p.playing { Icon::pause.path() } else { Icon::play.path() })
+                    .size(px(20.))
+                    .text_color(c(BG)),
+            )
+            .child(button_label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if on_air {
+                    this.send(Cmd::TogglePlay);
+                } else {
+                    this.send(Cmd::PlayContext(DJ_URI.to_string()));
+                    this.error = Some((crate::i18n::tr("Uruchamiam DJ…").into(), Instant::now()));
+                }
+                cx.notify();
+            }));
+        let mut page = self.scroll_page("dj").px(px(0.)).child(header).child(div().px(px(24.)).py(px(16.)).child(button));
+        if on_air {
+            let t = p.track.clone().unwrap();
+            let cover = self.cover(&t.image, 64., false, Icon::dj);
+            let mut body = div()
+                .px(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(Self::section_title(crate::i18n::tr("Teraz gra")))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(cover)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).truncate().child(t.name.to_string()))
+                                .child(div().text_color(c(SUB)).truncate().child(t.artists.to_string())),
+                        ),
+                );
+            let upcoming: Vec<Track> = p.upcoming.iter().take(15).cloned().collect();
+            if !upcoming.is_empty() {
+                body = body.child(Self::section_title(crate::i18n::tr("Następne")));
+                for (i, u) in upcoming.iter().enumerate() {
+                    body = body.child(self.queue_row(i, u, cx));
+                }
+            }
+            page = page.child(body);
+        } else {
+            page = page.child(
+                div()
+                    .px(px(24.))
+                    .text_color(c(SUB))
+                    .max_w(px(640.))
+                    .child(crate::i18n::tr(
+                        "DJ gra przez odtwarzacz Spotify (Soloist) i sam wybiera kolejne utwory. Przyciski „następny” i „poprzedni” sterują wtedy DJ-em.",
+                    )),
+            );
+        }
+        page.into_any_element()
     }
 
     fn render_settings(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2446,10 +2744,18 @@ impl Rustify {
                     .flex()
                     .items_center()
                     .gap(px(18.))
-                    .child(self.icon_btn("shuffle", Icon::shuffle, 20., if p.shuffle { ACCENT } else { SUB }, cx, |this, _| {
-                        this.playback.shuffle = !this.playback.shuffle;
-                        this.send(Cmd::ToggleShuffle)
-                    }))
+                    .child(self.icon_btn(
+                        "shuffle",
+                        if p.shuffle_mode == 2 { Icon::smart_shuffle } else { Icon::shuffle },
+                        20.,
+                        if p.shuffle_mode > 0 { ACCENT } else { SUB },
+                        cx,
+                        |this, _| {
+                            this.playback.shuffle_mode = (this.playback.shuffle_mode + 1) % 3;
+                            this.playback.shuffle = this.playback.shuffle_mode > 0;
+                            this.send(Cmd::ToggleShuffle)
+                        },
+                    ))
                     .child(self.icon_btn("prev", Icon::prev, 22., SUB, cx, |this, _| this.send(Cmd::Prev)))
                     .child(
                         div()
@@ -2557,6 +2863,7 @@ impl Rustify {
                     if this.show_now_playing {
                         this.show_queue = false;
                         this.show_friends = false;
+                        this.show_devices = false;
                     }
                 },
             ))
@@ -2574,11 +2881,28 @@ impl Rustify {
                     }
                 },
             ))
+            .child(self.icon_btn(
+                "toggle-devices",
+                Icon::devices,
+                20.,
+                if self.show_devices || p.elsewhere { ACCENT } else { SUB },
+                cx,
+                |this, _| {
+                    this.show_devices = !this.show_devices;
+                    if this.show_devices {
+                        this.show_queue = false;
+                        this.show_now_playing = false;
+                        this.show_friends = false;
+                        this.send(Cmd::LoadDevices);
+                    }
+                },
+            ))
             .child(self.icon_btn("toggle-queue", Icon::queue, 20., if self.show_queue { ACCENT } else { SUB }, cx, |this, _| {
                 this.show_queue = !this.show_queue;
                 if this.show_queue {
                     this.show_now_playing = false;
                     this.show_friends = false;
+                        this.show_devices = false;
                 }
             }))
             .child(self.icon_btn(
@@ -2656,9 +2980,17 @@ impl Rustify {
 impl Render for Rustify {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame = self.frame.wrapping_add(1);
+        {
+            let (b, maximized) = match window.window_bounds() {
+                WindowBounds::Windowed(b) => (b, false),
+                WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+            };
+            let rect = [f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)];
+            self.win_seen = Some((rect, maximized));
+        }
         // Content width = window − outer padding − sidebar − gaps − (queue panel) − page padding.
         let vw = f32::from(window.viewport_size().width);
-        let queue_w = if self.show_queue || self.show_now_playing || self.show_friends { 328. } else { 0. };
+        let queue_w = if self.show_queue || self.show_now_playing || self.show_friends || self.show_devices { 328. } else { 0. };
         self.content_w = (vw - 16. - 300. - 8. - queue_w - 48.).max(320.);
         let root = div()
             .size_full()
@@ -2710,6 +3042,7 @@ impl Render for Rustify {
             Route::Artist(_) => self.render_artist(cx),
             Route::Queue => self.render_queue(cx),
             Route::Settings => self.render_settings(cx),
+            Route::Dj => self.render_dj(cx),
             Route::Lyrics => self.render_lyrics(cx),
         };
         let sidebar = self.render_sidebar(cx);
@@ -2732,6 +3065,8 @@ impl Render for Rustify {
             Some(panel("panel-np", self.render_now_playing(cx)))
         } else if self.show_friends {
             Some(panel("panel-friends", self.render_friends(cx)))
+        } else if self.show_devices {
+            Some(panel("panel-devices", self.render_devices(cx)))
         } else {
             None
         };
@@ -2799,6 +3134,36 @@ impl Render for Rustify {
                     )
                     .children(queue),
             )
+            .when(self.playback.elsewhere, |d| {
+                let what = self.playback.track.as_ref().map(|t| format!(" – {} • {}", t.name, t.artists)).unwrap_or_default();
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .py(px(6.))
+                        .bg(c(0x14324a))
+                        .text_color(c(0xbfe3ff))
+                        .text_size(px(13.))
+                        .child(svg().path(Icon::devices.path()).size(px(18.)).text_color(c(0xbfe3ff)))
+                        .child(div().flex_1().truncate().child(format!("{}{}", crate::i18n::tr("Słuchasz na innym urządzeniu"), what)))
+                        .child(
+                            div()
+                                .id("take-over")
+                                .px(px(12.))
+                                .py(px(4.))
+                                .rounded_full()
+                                .bg(c(TEXT))
+                                .text_color(c(BG))
+                                .font_weight(FontWeight::BOLD)
+                                .cursor_pointer()
+                                .child(crate::i18n::tr("Słuchaj tutaj"))
+                                .on_click(cx.listener(|this, _, _, _| this.send(Cmd::TakeOver))),
+                        ),
+                )
+            })
             .when(&*self.engine.1 == crate::i18n::tr("Sparuj jednorazowo: otwórz Spotify (telefon lub PC w tej samej sieci), kliknij ikonę urządzeń i wybierz „Rustify”"), |d| {
                 d.child(
                     div()
@@ -3005,6 +3370,7 @@ impl Rustify {
 
 fn card_route(card: &Card) -> Route {
     match card.kind {
+        CardKind::Playlist if &*card.id == DJ_PLAYLIST_ID => Route::Dj,
         CardKind::Playlist => Route::Playlist(card.id.clone()),
         CardKind::Album => Route::Album(card.id.clone()),
         CardKind::Artist => Route::Artist(card.id.clone()),

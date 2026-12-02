@@ -3,6 +3,7 @@
 mod api;
 mod backend;
 mod collection;
+mod connect;
 mod core;
 mod i18n;
 mod icons;
@@ -65,10 +66,23 @@ fn main() {
         ui::bind_keys(cx);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        // Restore the last window placement (if it still looks sane).
+        let saved_window = std::fs::read(dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("rustify").join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| serde_json::from_value::<([f32; 4], bool)>(v.get("window")?.clone()).ok())
+            .filter(|(r, _)| r[2] >= 900. && r[3] >= 560. && r[0] > -2000. && r[1] > -200.);
+        let window_bounds = match saved_window {
+            Some((r, maximized)) => {
+                let b = Bounds::new(gpui::point(px(r[0]), px(r[1])), size(px(r[2]), px(r[3])));
+                if maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }
+            }
+            None => WindowBounds::Windowed(bounds),
+        };
         let mut ev_rx = Some(ev_rx);
         cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 window_min_size: Some(size(px(900.), px(560.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Rustify".into()),

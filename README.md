@@ -47,7 +47,12 @@ of a small, hand-written Rust core that talks to Spotify over plain HTTPS. Audio
 - 🎵 Playback through Spotify Soloist (official, Premium quality)
 - ⏯️ Play / pause / seek / next / previous, volume with mute
 - 🔀 Shuffle, 🔁 repeat (all / one), queue with "add to queue" and jump-to
+- 🎧 **AI DJ** — Spotify's DJ with its voice introductions, played by Spotify's own player
+- 🔀 **Smart shuffle** — mixes recommendations that fit the playlist into the queue (marked with ✨)
 - 📻 Track radio and **autoplay** — when your queue ends, similar music keeps playing
+- 📱 **Spotify Connect devices** — see your devices and move playback between them
+- ⏯️ **Picks up where you left off** — the last song (also from your phone) is ready, paused, at start-up;
+  "Listen here" takes over what is playing on another device
 - ⌨️ Global **media keys** (Windows) / **MPRIS** with now-playing info (Linux) and keyboard shortcuts
 - 🎤 Synced **lyrics** with the current line highlighted (click a line to seek)
 - 🎙️ Podcasts: show pages and episodes
@@ -56,8 +61,9 @@ of a small, hand-written Rust core that talks to Spotify over plain HTTPS. Audio
 - ❤️ Liked Songs, playlists, saved albums, followed artists, saved podcasts
 - ✅ Filled hearts for liked tracks and a check mark for tracks already in your playlists
 - ✏️ Playlist editing: create, rename, delete, add / remove tracks, **drag & drop to reorder**
-- 🔎 Filter inside a playlist, recent searches
+- 🔎 Filter and sort inside a playlist, recent searches
 - 👥 Friend activity panel
+- 🪟 Remembers window size and position
 
 **Browsing**
 - 🏠 Home with recently played, your albums, artists and playlists
@@ -198,8 +204,11 @@ Logging out from Rustify removes the stored refresh token.
 
 - **No offline downloads.** Spotify's downloaded files are DRM protected; Rustify does not
   and will not circumvent that.
-- **No Spotify Connect remote control** of other devices. You can still control Rustify
-  from your phone through Soloist.
+- **Spotify Connect:** you can see your devices and move playback, but not change another
+  device's volume from Rustify. Audio output device, crossfade and sound quality are not
+  configurable (Soloist does not expose them).
+- **Smart shuffle** is Rustify's own (Soloist cannot switch Spotify's). It works on lists Rustify
+  plays itself; while the DJ or another device drives playback, shuffle is Spotify's normal one.
 - **macOS:** no media-key / Now Playing integration yet, and only Apple Silicon Macs
   (Soloist has no Intel build). The app is ad-hoc signed but not notarized.
 - **Linux:** needs a GPU driver with Vulkan (GPUI renders with Vulkan).

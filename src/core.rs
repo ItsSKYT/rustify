@@ -201,6 +201,19 @@ impl Core {
         accept: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>> {
+        self.request_with_headers(method, path, content_type, accept, body, &[]).await
+    }
+
+    /// Like `request`, with extra headers (e.g. the Connect connection id).
+    pub async fn request_with_headers(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: Option<&str>,
+        accept: Option<&str>,
+        body: Option<Vec<u8>>,
+        headers: &[(&str, String)],
+    ) -> Result<Vec<u8>> {
         let url = if path.starts_with("http") { path.to_string() } else { format!("{SPCLIENT}{path}") };
         let _permit = self.limiter.acquire().await?;
         let mut delay = Duration::from_millis(400);
@@ -220,6 +233,9 @@ impl Core {
             }
             if let Some(b) = &body {
                 rb = rb.body(b.clone());
+            }
+            for (k, v) in headers {
+                rb = rb.header(*k, v);
             }
             let resp = match rb.send().await {
                 Ok(r) => r,

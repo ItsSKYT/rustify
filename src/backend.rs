@@ -51,6 +51,20 @@ pub enum Cmd {
     RestartEngine,
     /// Retry the automatic login (network was down).
     RetryLogin,
+    /// Let Spotify play a whole context itself (used for the AI DJ).
+    PlayContext(String),
+    /// Move playback from another device to Rustify ("listen here").
+    TakeOver,
+    /// Fetch the account's Spotify Connect devices.
+    LoadDevices,
+    /// Remove everything added with "Add to queue".
+    ClearQueue,
+    /// Remember the window placement: x, y, width, height, maximized.
+    SaveWindow([f32; 4], bool),
+    /// Move playback to a Connect device (device id).
+    TransferTo(Str),
+    /// Smart shuffle recommendations arrived for queue generation `gen`.
+    SmartRecs { generation: u64, recs: Vec<Track> },
     /// Load a playlist / album / artist / liked songs and start playing it from the top.
     PlayRoute(Route),
     /// Start a radio (inspired-by mix) from a track.
@@ -98,6 +112,7 @@ pub enum Event {
     /// Liked track ids and ids of tracks that are in the user's own playlists.
     LibraryIndex { liked: Vec<Str>, in_playlists: Vec<Str> },
     Friends(Vec<FriendActivity>),
+    Devices(Vec<ConnectDevice>),
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -113,6 +128,12 @@ struct Settings {
     soloist_path: Option<String>,
     #[serde(default)]
     soloist_key: Option<String>,
+    /// 0 = off, 1 = shuffle, 2 = smart shuffle (replaces `shuffle`).
+    #[serde(default)]
+    shuffle_mode: Option<u8>,
+    /// Window placement: [x, y, width, height] and maximized flag.
+    #[serde(default)]
+    window: Option<([f32; 4], bool)>,
     /// UI language code ("pl", "en", "de", "es").
     #[serde(default)]
     language: Option<String>,
@@ -131,10 +152,13 @@ struct SoloState {
     expect: Option<Str>,
     confirmed: bool,
     status: String,
+    /// Soloist's own shuffle/repeat are switched off while Rustify runs the queue.
+    neutral: bool,
 }
 
 struct Conn {
     session: Arc<Core>,
+    connect: Arc<crate::connect::Connect>,
     api: Arc<Api>,
     user: Str,
 }
@@ -162,6 +186,14 @@ struct Backend {
     /// Why the playback engine isn't running (shown in the UI).
     engine_error: Option<String>,
     engine_restarts: u32,
+    /// Spotify drives playback (see `PlaybackState::native`).
+    native: bool,
+    native_queue: Vec<Track>,
+    native_context: Option<String>,
+    elsewhere: bool,
+    /// Smart shuffle bookkeeping.
+    recommended: std::collections::HashSet<Str>,
+    ctx_gen: u64,
 }
 
 pub fn spawn(ev: UnboundedSender<Event>) -> mpsc::UnboundedSender<Cmd> {
@@ -211,6 +243,12 @@ async fn run(ev: UnboundedSender<Event>, cmd_tx: mpsc::UnboundedSender<Cmd>, mut
         engine: Engine::None,
         engine_error: None,
         engine_restarts: 0,
+        native: false,
+        native_queue: Vec::new(),
+        native_context: None,
+        elsewhere: false,
+        recommended: std::collections::HashSet::new(),
+        ctx_gen: 0,
     };
 
     b.try_auto_login().await;
@@ -304,7 +342,8 @@ impl Backend {
             let s = core.clone();
             tokio::spawn(async move { selftest(s).await });
         }
-        self.conn = Some(Conn { session: core, api, user: user.clone() });
+        let connect = crate::connect::Connect::start(core.clone()).await;
+        self.conn = Some(Conn { session: core, connect, api, user: user.clone() });
         self.send(Event::User(user));
         self.send(Event::Auth(AuthStatus::LoggedIn));
         self.start_engine().await;
@@ -369,6 +408,7 @@ impl Backend {
                         expect: None,
                         confirmed: false,
                         status: crate::i18n::tr("Łączenie z Soloist…").into(),
+                        neutral: false,
                     });
                     self.engine_status();
                     return;
@@ -428,7 +468,7 @@ impl Backend {
     /// Soloist plays one track per request; we run the queue and detect the end of each track.
     fn solo_tick(&mut self) {
         let Engine::Soloist(st) = &self.engine else { return };
-        if !st.confirmed || !self.playing {
+        if self.native || !st.confirmed || !self.playing {
             return;
         }
         let Some(t) = &self.current else { return };
@@ -494,13 +534,36 @@ impl Backend {
                 } else {
                     crate::i18n::tr("Sparuj jednorazowo: otwórz Spotify (telefon lub PC w tej samej sieci), kliknij ikonę urządzeń i wybierz „Rustify”").into()
                 };
-                if st.logged_in {
-                    st.s.neutral_options();
-                }
                 self.engine_status();
             }
             "device_changed" => {
                 st.active = v.get("is_active").and_then(|b| b.as_bool()).unwrap_or(false);
+                if st.active {
+                    self.elsewhere = false;
+                    self.emit_state();
+                }
+            }
+            "queue_changed" => {
+                if self.native {
+                    self.native_queue = v
+                        .get("upcoming")
+                        .and_then(|u| u.as_array())
+                        .map(|a| a.iter().filter_map(|q| q.get("item").and_then(crate::soloist::entity_track)).collect())
+                        .unwrap_or_default();
+                    self.emit_state();
+                }
+            }
+            "context_changed" => {
+                if self.native {
+                    self.native_context = v.get("context").and_then(entity_uri).map(str::to_string);
+                    self.context_name = v
+                        .get("context")
+                        .and_then(|c| c.get("decorations")?.get("identity")?.get("name")?.as_str())
+                        .filter(|n| !n.is_empty())
+                        .map(Into::into)
+                        .or_else(|| self.is_dj().then(|| crate::i18n::tr("DJ").into()));
+                    self.emit_state();
+                }
             }
             "error" => {
                 let m = v.get("message").and_then(|m| m.as_str()).unwrap_or(crate::i18n::tr("błąd")).to_string();
@@ -508,20 +571,49 @@ impl Backend {
                 self.send(Event::Error(crate::i18n::trf("Soloist: {}", &[&m])));
             }
             "track_changed" | "playback_state" => {
-                if let Some(u) = v.get("item").and_then(entity_uri) {
-                    let expected = st.expect.as_deref() == Some(u);
-                    let ours = self.current.as_ref().is_some_and(|t| &*t.uri == u);
-                    if expected || (ours && st.expect.is_none()) {
-                        st.confirmed = true;
-                        st.expect = None;
-                    } else if st.confirmed && !ours {
-                        // Soloist moved on by itself (e.g. autoplay): continue with our queue.
-                        st.confirmed = false;
-                        self.next(true);
-                        return;
+                let item = v.get("item").cloned();
+                let item_uri = item.as_ref().and_then(entity_uri).map(str::to_string);
+                if kind == "playback_state" {
+                    if let Some(a) = v.get("is_active").and_then(|b| b.as_bool()) {
+                        st.active = a;
+                    }
+                    let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                    // Spotify reports the account's session; if we are not the active device and it
+                    // is playing, it is playing somewhere else.
+                    self.elsewhere = !st.active && status == "playing";
+                    if self.native {
+                        self.native_context = v.get("context").and_then(entity_uri).map(str::to_string);
                     }
                 }
-                let confirmed = st.confirmed;
+                if let (Some(u), Some(item)) = (item_uri.as_deref(), item.as_ref()) {
+                    let expected = st.expect.as_deref() == Some(u);
+                    let ours = self.current.as_ref().is_some_and(|t| &*t.uri == u);
+                    let waiting = st.expect.is_some();
+                    let was_confirmed = st.confirmed;
+                    if self.native {
+                        self.follow_spotify(item);
+                    } else if expected || (ours && !waiting) {
+                        st.confirmed = true;
+                        st.expect = None;
+                    } else if waiting {
+                        // Still waiting for the track we asked for: ignore stale events.
+                    } else if self.current.is_none() {
+                        // Start-up: show the account's last session, paused where it stopped
+                        // (this is also what was last playing on another device).
+                        self.enter_native(item);
+                    } else if was_confirmed && self.near_end() {
+                        // Our track ended and Spotify moved on by itself: continue our queue.
+                        if let Engine::Soloist(st) = &mut self.engine {
+                            st.confirmed = false;
+                        }
+                        self.next(true);
+                        return;
+                    } else {
+                        // Something else changed the track (Spotify app on the phone, DJ…): follow it.
+                        self.enter_native(item);
+                    }
+                }
+                let confirmed = matches!(&self.engine, Engine::Soloist(st) if st.confirmed) || self.native;
                 if kind == "playback_state" {
                     if let Some(status) = v.get("status").and_then(|s| s.as_str()) {
                         let status = status.to_string();
@@ -544,7 +636,7 @@ impl Backend {
                 }
             }
             "position_sync" => {
-                if st.confirmed {
+                if st.confirmed || self.native {
                     if let Some((ms, _)) = position(&v) {
                         self.set_pos(ms);
                         self.emit_state();
@@ -560,7 +652,7 @@ impl Backend {
     }
 
     fn apply_solo_status(&mut self, status: &str) {
-        let confirmed = matches!(&self.engine, Engine::Soloist(st) if st.confirmed);
+        let confirmed = self.native || matches!(&self.engine, Engine::Soloist(st) if st.confirmed);
         let pos = self.current_pos_ms();
         match status {
             "playing" if confirmed => {
@@ -574,6 +666,10 @@ impl Backend {
                 self.loading = false;
             }
             "buffering" => self.loading = true,
+            "idle" if self.native => {
+                self.playing = false;
+                self.loading = false;
+            }
             "idle" => {
                 let near_end = self.current.as_ref().is_some_and(|t| pos + 3000 >= t.duration_ms);
                 if confirmed && near_end {
@@ -665,10 +761,80 @@ impl Backend {
                     return;
                 }
                 let index = index.min(tracks.len() - 1);
+                self.leave_native();
                 self.ctx = tracks;
+                self.ctx_gen += 1;
+                self.recommended.clear();
                 self.context_name = context;
                 self.build_order(index);
                 self.load_current(0);
+                if self.shuffle_mode() == 2 {
+                    self.fetch_smart_recs();
+                }
+            }
+            Cmd::PlayContext(uri) => self.play_context(&uri),
+            Cmd::TakeOver => {
+                if let Engine::Soloist(st) = &self.engine {
+                    st.s.activate();
+                    st.s.resume();
+                }
+                self.native = true;
+                self.elsewhere = false;
+                self.emit_state();
+            }
+            Cmd::SmartRecs { generation, recs } => self.apply_smart_recs(generation, recs),
+            Cmd::ClearQueue => {
+                self.user_queue.clear();
+                self.emit_state();
+            }
+            Cmd::SaveWindow(rect, maximized) => {
+                self.settings.window = Some((rect, maximized));
+                self.save_settings();
+            }
+            Cmd::LoadDevices => {
+                let Some(c) = &self.conn else { return };
+                let connect = c.connect.clone();
+                let ev = self.ev.clone();
+                tokio::spawn(async move {
+                    match connect.devices().await {
+                        Ok((list, _)) => {
+                            let _ = ev.unbounded_send(Event::Devices(list));
+                        }
+                        Err(e) => log::warn!("connect devices: {e}"),
+                    }
+                });
+            }
+            Cmd::TransferTo(target) => {
+                let Some(c) = &self.conn else { return };
+                let connect = c.connect.clone();
+                let (ev, tx) = (self.ev.clone(), self.cmd_tx.clone());
+                tokio::spawn(async move {
+                    let res = async {
+                        let (list, active) = connect.devices().await?;
+                        let target_dev = list.iter().find(|d| d.id == target).cloned();
+                        // Rustify itself is driven through Soloist ("listen here").
+                        if target_dev.as_ref().is_some_and(|d| &*d.name == "Rustify") {
+                            let _ = tx.send(Cmd::TakeOver);
+                            return Ok(());
+                        }
+                        let from = active
+                            .or_else(|| list.iter().find(|d| &*d.name == "Rustify").map(|d| d.id.to_string()))
+                            .ok_or_else(|| anyhow!("{}", crate::i18n::tr("Nic teraz nie gra")))?;
+                        if from == *target {
+                            return Ok(());
+                        }
+                        connect.transfer(&from, &target).await?;
+                        let name = target_dev.map(|d| d.name.to_string()).unwrap_or_default();
+                        let _ = ev.unbounded_send(Event::Error(crate::i18n::trf("Przenoszę odtwarzanie na {}…", &[&name])));
+                        Ok::<_, anyhow::Error>(())
+                    }
+                    .await;
+                    if let Err(e) = res {
+                        let _ = ev.unbounded_send(Event::Error(crate::i18n::trf("Urządzenia: {}", &[&e])));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    let _ = tx.send(Cmd::LoadDevices);
+                });
             }
             Cmd::TogglePlay => {
                 if self.current.is_none() {
@@ -678,6 +844,16 @@ impl Backend {
                     self.e_pause();
                 } else {
                     self.e_resume();
+                }
+            }
+            Cmd::Next if self.native => {
+                if let Engine::Soloist(st) = &self.engine {
+                    st.s.skip_next();
+                }
+            }
+            Cmd::Prev if self.native => {
+                if let Engine::Soloist(st) = &self.engine {
+                    st.s.skip_prev();
                 }
             }
             Cmd::Next => self.next(false),
@@ -694,19 +870,68 @@ impl Backend {
                 self.emit_state();
             }
             Cmd::ToggleShuffle => {
-                self.settings.shuffle = !self.settings.shuffle;
+                // Off → shuffle → smart shuffle → off
+                let mode = (self.shuffle_mode() + 1) % 3;
+                self.settings.shuffle_mode = Some(mode);
+                self.settings.shuffle = mode > 0;
                 self.save_settings();
-                let cur = self.order.get(self.pos).copied().unwrap_or(0);
-                if !self.ctx.is_empty() {
-                    self.build_order(cur);
+                if self.native {
+                    if let Engine::Soloist(st) = &self.engine {
+                        st.s.set_shuffle(mode > 0);
+                    }
+                } else {
+                    match mode {
+                        1 => {
+                            let cur = self.order.get(self.pos).copied().unwrap_or(0);
+                            if !self.ctx.is_empty() {
+                                self.build_order(cur);
+                            }
+                        }
+                        2 => self.fetch_smart_recs(),
+                        _ => {
+                            // Off: drop pending recommendations, back to the original order.
+                            let cur = self.order.get(self.pos).copied().unwrap_or(0);
+                            let rec_ids = std::mem::take(&mut self.recommended);
+                            let base: Vec<usize> =
+                                (0..self.ctx.len()).filter(|&i| !rec_ids.contains(&self.ctx[i].id) || i == cur).collect();
+                            self.order = base;
+                            self.pos = self.order.iter().position(|&i| i == cur).unwrap_or(0);
+                            self.ctx_gen += 1;
+                        }
+                    }
                 }
+                let msg = match mode {
+                    1 => "Odtwarzanie losowe włączone",
+                    2 => "Inteligentne odtwarzanie losowe – dodaję rekomendacje",
+                    _ => "Odtwarzanie losowe wyłączone",
+                };
+                self.send(Event::Error(crate::i18n::tr(msg).into()));
                 self.emit_state();
             }
             Cmd::CycleRepeat => {
                 let r = self.repeat().cycle();
                 self.settings.repeat = r as u8;
                 self.save_settings();
+                if self.native {
+                    if let Engine::Soloist(st) = &self.engine {
+                        st.s.set_repeat(r);
+                    }
+                }
                 self.emit_state();
+            }
+            Cmd::Enqueue(t) if self.native => {
+                if let Engine::Soloist(st) = &self.engine {
+                    st.s.add_to_queue(&t.uri);
+                    st.s.get_queue();
+                }
+            }
+            Cmd::JumpInQueue(i) if self.native => {
+                // Spotify has no "skip to"; skipping forward reaches the same item.
+                if let Engine::Soloist(st) = &self.engine {
+                    for _ in 0..=i {
+                        st.s.skip_next();
+                    }
+                }
             }
             Cmd::Enqueue(t) => {
                 self.user_queue.push_back(t);
@@ -912,6 +1137,8 @@ impl Backend {
                     }
                 });
             }
+            Cmd::PlayRoute(Route::Dj) => self.play_context(DJ_URI),
+            Cmd::PlayRoute(Route::Playlist(id)) if &*id == DJ_PLAYLIST_ID => self.play_context(DJ_URI),
             Cmd::PlayRoute(route) => {
                 let Some(c) = &self.conn else { return };
                 let session = c.session.clone();
@@ -1092,7 +1319,7 @@ impl Backend {
                     Route::Album(id) => send_page(PageData::Tracks(crate::internal::album(&session, id).await?)),
                     Route::Artist(id) => send_page(PageData::Artist(crate::internal::artist(&session, id).await?)),
                     Route::Show(id) => send_page(PageData::Tracks(crate::internal::show(&session, id).await?)),
-                    Route::Search | Route::Queue | Route::Settings | Route::Lyrics => {}
+                    Route::Search | Route::Queue | Route::Settings | Route::Lyrics | Route::Dj => {}
                 }
                 Ok(())
             }
@@ -1156,6 +1383,10 @@ impl Backend {
             }
             if !st.active {
                 st.s.activate();
+            }
+            if !st.neutral {
+                st.s.neutral_options();
+                st.neutral = true;
             }
             st.s.play_uri(&t.uri);
             if start_ms > 0 {
@@ -1254,27 +1485,163 @@ impl Backend {
         });
     }
 
+    fn shuffle_mode(&self) -> u8 {
+        self.settings.shuffle_mode.unwrap_or(if self.settings.shuffle { 1 } else { 0 })
+    }
+
+    fn is_dj(&self) -> bool {
+        self.native && self.native_context.as_deref() == Some(DJ_URI)
+    }
+
+    fn near_end(&self) -> bool {
+        self.current.as_ref().is_some_and(|t| t.duration_ms > 0 && self.current_pos_ms() + 5000 >= t.duration_ms)
+    }
+
+    /// Spotify takes over: follow whatever Soloist plays.
+    fn enter_native(&mut self, item: &serde_json::Value) {
+        log::info!("following Spotify playback");
+        self.native = true;
+        self.user_queue.clear();
+        self.recommended.clear();
+        self.native_queue.clear();
+        if let Engine::Soloist(st) = &mut self.engine {
+            st.expect = None;
+            st.confirmed = true;
+            st.neutral = false;
+            st.s.get_queue();
+        }
+        self.follow_spotify(item);
+    }
+
+    fn follow_spotify(&mut self, item: &serde_json::Value) {
+        if let Some(t) = crate::soloist::entity_track(item) {
+            let changed = self.current.as_ref().map(|c| &c.uri) != Some(&t.uri);
+            if changed && t.uri.starts_with("spotify:track:") {
+                self.history.retain(|h| h.id != t.id);
+                self.history.insert(0, t.clone());
+                self.history.truncate(30);
+            }
+            self.current = Some(t);
+            self.loading = false;
+        }
+    }
+
+    fn leave_native(&mut self) {
+        self.native = false;
+        self.native_queue.clear();
+        self.native_context = None;
+        self.elsewhere = false;
+    }
+
+    /// Spotify plays a whole context itself (AI DJ).
+    fn play_context(&mut self, uri: &str) {
+        let Engine::Soloist(st) = &mut self.engine else {
+            self.send(Event::Error(crate::i18n::tr("Odtwarzacz nie jest gotowy – sprawdź Ustawienia").into()));
+            return;
+        };
+        if !st.logged_in {
+            let _ = self.ev.unbounded_send(Event::Error(
+                crate::i18n::tr("Najpierw sparuj Soloist: w aplikacji Spotify wybierz urządzenie „Rustify”").into(),
+            ));
+            return;
+        }
+        if !st.active {
+            st.s.activate();
+        }
+        st.s.play_uri(uri);
+        st.expect = None;
+        st.confirmed = true;
+        st.neutral = false;
+        self.native = true;
+        self.native_context = Some(uri.to_string());
+        self.native_queue.clear();
+        self.user_queue.clear();
+        self.recommended.clear();
+        self.loading = true;
+        self.context_name = (uri == DJ_URI).then(|| crate::i18n::tr("DJ").into());
+        self.emit_state();
+    }
+
+    /// Smart shuffle: fetch songs similar to this list (radio of a few of its tracks).
+    fn fetch_smart_recs(&mut self) {
+        let Some(c) = &self.conn else { return };
+        if self.ctx.is_empty() {
+            return;
+        }
+        let core = c.session.clone();
+        let ctx = self.ctx.clone();
+        let generation = self.ctx_gen;
+        let tx = self.cmd_tx.clone();
+        // Seeds: the current song plus two random ones from the list.
+        let mut seeds: Vec<Track> = self.current.iter().cloned().collect();
+        let mut pool: Vec<&Track> = ctx.iter().filter(|t| t.uri.starts_with("spotify:track:")).collect();
+        pool.shuffle(&mut rand::rng());
+        seeds.extend(pool.into_iter().take(2).cloned());
+        tokio::spawn(async move {
+            let have: std::collections::HashSet<&str> = ctx.iter().map(|t| &*t.id).collect();
+            let wanted = (ctx.len() / 3).clamp(5, 30);
+            let mut recs: Vec<Track> = Vec::new();
+            for seed in &seeds {
+                if let Ok(list) = crate::internal::radio(&core, seed).await {
+                    for t in list {
+                        if !have.contains(&*t.id) && !recs.iter().any(|r| r.id == t.id) {
+                            recs.push(t);
+                        }
+                    }
+                }
+            }
+            recs.shuffle(&mut rand::rng());
+            recs.truncate(wanted);
+            let _ = tx.send(Cmd::SmartRecs { generation, recs });
+        });
+    }
+
+    /// Inserts recommendations after the current song, one in every three places.
+    fn apply_smart_recs(&mut self, generation: u64, recs: Vec<Track>) {
+        if generation != self.ctx_gen || self.shuffle_mode() != 2 || self.native || recs.is_empty() {
+            return;
+        }
+        let base = self.ctx.len();
+        let mut all = (*self.ctx).clone();
+        all.extend(recs.iter().cloned());
+        self.ctx = Arc::new(all);
+        for t in &recs {
+            self.recommended.insert(t.id.clone());
+        }
+        let mut at = self.pos + 3;
+        for i in 0..recs.len() {
+            let at_clamped = at.min(self.order.len());
+            self.order.insert(at_clamped, base + i);
+            at = at_clamped + 3;
+        }
+        log::info!("smart shuffle: {} recommendations added", recs.len());
+        self.emit_state();
+    }
+
     fn emit_state(&self) {
         crate::mediakeys::update(crate::mediakeys::NowPlaying::from_track(self.current.as_ref(), self.playing));
-        let upcoming: Vec<Track> = self
-            .order
-            .iter()
-            .skip(self.pos + 1)
-            .take(50)
-            .filter_map(|&i| self.ctx.get(i).cloned())
-            .collect();
+        let upcoming: Vec<Track> = if self.native {
+            self.native_queue.iter().take(50).cloned().collect()
+        } else {
+            self.order.iter().skip(self.pos + 1).take(50).filter_map(|&i| self.ctx.get(i).cloned()).collect()
+        };
         let volume = self.settings.volume.unwrap_or(u16::MAX / 2);
         self.send(Event::Playback(PlaybackState {
             track: self.current.clone(),
             playing: self.playing,
             loading: self.loading,
             position_ms: self.current_pos_ms(),
-            shuffle: self.settings.shuffle,
+            shuffle: self.shuffle_mode() > 0,
             repeat: self.repeat(),
             volume,
             user_queue: self.user_queue.iter().take(50).cloned().collect(),
             upcoming,
             context_name: self.context_name.clone(),
+            native: self.native,
+            is_dj: self.is_dj(),
+            elsewhere: self.elsewhere,
+            shuffle_mode: self.shuffle_mode(),
+            recommended: self.recommended.iter().cloned().collect(),
         }));
     }
 }

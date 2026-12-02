@@ -47,7 +47,12 @@ Muzykę odtwarza **Spotify Soloist**, oficjalny odtwarzacz Spotify bez interfejs
 - 🎵 Odtwarzanie przez Spotify Soloist (oficjalny, jakość Premium)
 - ⏯️ Play / pauza / przewijanie / następny / poprzedni, głośność z wyciszaniem
 - 🔀 Losowo, 🔁 powtarzanie (wszystko / jeden), kolejka z „dodaj do kolejki” i przeskakiwaniem
+- 🎧 **AI DJ**: DJ Spotify z zapowiedziami głosowymi, odtwarzany przez oficjalny odtwarzacz Spotify
+- 🔀 **Inteligentne odtwarzanie losowe**: wplata w kolejkę rekomendacje pasujące do playlisty (oznaczone ✨)
 - 📻 Radio utworu i **autoodtwarzanie**: gdy kolejka się skończy, gra podobna muzyka
+- 📱 **Urządzenia Spotify Connect**: lista Twoich urządzeń i przenoszenie odtwarzania między nimi
+- ⏯️ **Kontynuacja słuchania**: po uruchomieniu czeka ostatni utwór (także z telefonu), zatrzymany
+  w miejscu przerwania; „Słuchaj tutaj” przejmuje to, co gra na innym urządzeniu
 - ⌨️ Globalne **klawisze multimedialne** (Windows) / **MPRIS** z informacją o utworze (Linux) i skróty klawiszowe
 - 🎤 Zsynchronizowane **teksty piosenek** z podświetloną linijką (kliknięcie linijki przewija utwór)
 - 🎙️ Podcasty: strony podcastów i odcinki
@@ -56,8 +61,9 @@ Muzykę odtwarza **Spotify Soloist**, oficjalny odtwarzacz Spotify bez interfejs
 - ❤️ Polubione utwory, playlisty, zapisane albumy, obserwowani wykonawcy, zapisane podcasty
 - ✅ Wypełnione serduszka przy polubionych i ptaszek przy utworach, które już są na Twoich playlistach
 - ✏️ Edycja playlist: tworzenie, zmiana nazwy, usuwanie, dodawanie i usuwanie utworów, **przeciąganie, by zmienić kolejność**
-- 🔎 Filtr w playliście, ostatnie wyszukiwania
+- 🔎 Filtrowanie i sortowanie playlisty, ostatnie wyszukiwania
 - 👥 Panel aktywności znajomych
+- 🪟 Zapamiętuje rozmiar i pozycję okna
 
 **Przeglądanie**
 - 🏠 Strona główna z ostatnio odtwarzanymi, Twoimi albumami, wykonawcami i playlistami
@@ -198,8 +204,12 @@ Wylogowanie z Rustify usuwa zapisany token odświeżania.
 
 - **Brak pobierania offline.** Pobierane pliki Spotify są chronione DRM; Rustify tego nie
   obchodzi i nie będzie obchodzić.
-- **Brak sterowania innymi urządzeniami** przez Spotify Connect. Rustify możesz za to
-  sterować z telefonu (przez Soloist).
+- **Spotify Connect:** widzisz swoje urządzenia i przenosisz odtwarzanie, ale z Rustify nie
+  zmienisz głośności innego urządzenia. Urządzenie wyjściowe audio, crossfade i jakość dźwięku
+  nie są konfigurowalne (Soloist ich nie udostępnia).
+- **Inteligentne odtwarzanie losowe** to rozwiązanie Rustify (Soloist nie pozwala włączyć wersji
+  Spotify). Działa na listach, które prowadzi Rustify; gdy gra DJ albo inne urządzenie, losowanie
+  działa jak zwykłe losowanie Spotify.
 - **macOS:** na razie bez klawiszy multimedialnych i „Teraz odtwarzane” w systemie, tylko
   Maki z Apple Silicon (Soloist nie ma wersji na Intel). Aplikacja ma podpis ad-hoc, ale nie
   jest notaryzowana.

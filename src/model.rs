@@ -69,7 +69,22 @@ pub struct PlaybackState {
     /// Next tracks from the current context (album / playlist), max ~50.
     pub upcoming: Vec<Track>,
     pub context_name: Option<Str>,
+    /// Spotify (Soloist) drives playback: DJ, a session taken over from another device, or the
+    /// last session restored at start-up. Next/previous/queue then go to Spotify.
+    pub native: bool,
+    /// The current context is Spotify's AI DJ.
+    pub is_dj: bool,
+    /// Another device is playing right now (offer "listen here").
+    pub elsewhere: bool,
+    /// 0 = off, 1 = shuffle, 2 = smart shuffle.
+    pub shuffle_mode: u8,
+    /// Ids of tracks smart shuffle added as recommendations.
+    pub recommended: Vec<Str>,
 }
+
+/// Spotify's AI DJ is a per-user playlist that only Spotify's player can play.
+pub const DJ_PLAYLIST_ID: &str = "37i9dQZF1EYkqdzj48dyYq";
+pub const DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 
 /// What a page (route) shows. Used both as navigation key and API request.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -87,6 +102,8 @@ pub enum Route {
     Settings,
     /// Full-screen lyrics of the current track.
     Lyrics,
+    /// Spotify's AI DJ.
+    Dj,
 }
 
 /// Lyrics as returned by Spotify for a track (displayed in-app only).
@@ -161,6 +178,17 @@ pub enum PageData {
     Tracks(TrackListPage),
     Artist(ArtistPage),
     Search(SearchPage),
+}
+
+/// A Spotify Connect device of the account.
+#[derive(Clone, Debug)]
+pub struct ConnectDevice {
+    pub id: Str,
+    pub name: Str,
+    /// COMPUTER, SMARTPHONE, SPEAKER, TV, …
+    pub kind: Str,
+    pub volume: Option<u8>,
+    pub is_active: bool,
 }
 
 /// A friend's current/last played track (friend activity panel).
